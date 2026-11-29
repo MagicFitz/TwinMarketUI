@@ -7,6 +7,8 @@ import { AgentDistribution } from "./agents/AgentDistribution.jsx";
 import { MarketChart } from "./MarketChart.jsx";
 import { MarketWorkbench, TushareConnection } from "./MarketData.jsx";
 import { ModelSettings } from "./ModelSettings.jsx";
+import { PerformancePage } from "./benchmark/calibration/PerformancePage.jsx";
+import { BenchmarkPreflight } from "./benchmark/components/BenchmarkPreflight.jsx";
 import { DEFAULTS } from "./experiments/NewExperiment.jsx";
 import { useRouter } from "./router.jsx";
 
@@ -29,6 +31,8 @@ const AGENT_VIEWS = [
   ["distribution", "群体分布"],
   ["list", "列表"],
   ["workbench", "配置工作台"],
+  ["probe", "单 Agent 测速"],
+  ["performance", "性能评估"],
 ];
 
 function AgentWorkbench({ group }) {
@@ -102,6 +106,8 @@ export function AgentSpace({ catalog, refresh }) {
       )}
       {view === "list" && <AgentExplorer runId="template" onSelect={setSelected} refresh={refresh} />}
       {view === "workbench" && <AgentWorkbench group={g} />}
+      {view === "probe" && <BenchmarkPreflight />}
+      {view === "performance" && <PerformancePage embedded />}
       {selected && <AgentDialog runId="template" agentId={selected} onClose={() => setSelected(null)} />}
     </>
   );

@@ -5,6 +5,7 @@ import asyncio
 import json
 import shutil
 import sqlite3
+from datetime import date as DateType
 from pathlib import Path
 from typing import Any, Literal
 
@@ -35,7 +36,14 @@ from server.results import (
 from server.market_bundle import MarketInputError, mds_client
 from server.run_service import create_run, materialize_market, normalize_config, write_manifest
 from server.runtime_service import reclassify_completed_runs, runtime_snapshot, store_for
+from server.services.agent_samples import AgentSampleService
 from server.services.agents import AgentService
+from server.services.benchmark_tasks import BenchmarkTaskService
+from server.services.calibration_tasks import CalibrationTaskService
+from server.services.calibration_concurrent import CalibrationConcurrentService
+from server.services.calibration_estimate import CalibrationEstimateService
+from server.services.calibration_results import CalibrationResultService
+from server.services.calibration_warmup import CalibrationWarmupService
 from server.services.catalog import CatalogService
 from server.services.documentation import DocumentationService
 from server.services.logs import LogService
@@ -56,6 +64,59 @@ class RunCreate(BaseModel):
 class RetryRequest(BaseModel):
     # auto: resume after the last committed day when possible, otherwise start over.
     mode: Literal["auto", "resume", "restart"] = "auto"
+
+
+class BenchmarkTaskCreate(BaseModel):
+    """One single-Agent probe; the model config comes from the settings page."""
+
+    user_id: str = Field(min_length=1, max_length=64)
+    date: DateType = Field(default=DateType(2023, 6, 15))
+    user_count: int | None = Field(default=None, ge=1, le=10000)
+    debug: bool = False
+
+
+class CalibrationCreate(BaseModel):
+    """校准配置：只保存配置快照与样本名单，不启动 Agent、不调用模型。"""
+
+    # 目标正式实验：已创建实验用 run_id，尚未创建时从实验配置传入 user_count。
+    run_id: str | None = Field(default=None, max_length=64)
+    formal_user_count: int | None = Field(default=None, ge=1, le=1000)
+    formal_max_workers: int | None = Field(default=None, ge=1)
+    # 省略的字段使用校准配置默认值，具体范围在服务层按目标实验校验。
+    sample_count: int | None = Field(default=None, ge=1)
+    concurrency: int | None = Field(default=None, ge=1)
+    sampling_rule: str | None = Field(default=None, max_length=64)
+    random_seed: int | None = None
+    calibration_date: DateType | None = None
+
+
+class CalibrationWarmupRequest(BaseModel):
+    """串行预热：只执行 1–2 个真实 Agent，不测并发吞吐量。"""
+
+    agent_limit: int | None = Field(default=None, ge=1)
+    # 仅在确认上次执行已中断（或需显式重跑）时使用；历史 warmup 仍会归档保留。
+    force: bool = False
+
+
+class CalibrationConcurrentRequest(BaseModel):
+    """受控并发校准：同一组 Agent 在低到高并发梯度各执行一次。"""
+
+    agent_count: int | None = Field(default=None, ge=1, le=8)
+    # 默认 [2, 4]；第一版不自动提高并发做压力测试。
+    levels: list[int] | None = Field(default=None)
+    force: bool = False
+
+
+class CalibrationEstimateRequest(BaseModel):
+    """正式实验 Agent 决策耗时估算：读取校准数据，不执行 Agent。"""
+
+    run_id: str | None = None
+    formal_user_count: int | None = Field(default=None, ge=1)
+    formal_max_workers: int | None = Field(default=None, ge=1)
+    activate_prob: float | None = Field(default=None, ge=0.0, le=1.0)
+    start_date: str | None = None
+    end_date: str | None = None
+    prob_of_technical: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class LanguageModelUpdate(BaseModel):
@@ -120,11 +181,38 @@ def create_app(
     model_settings_service = ModelSettingsService(settings)
     documentation_service = DocumentationService(settings)
     agent_service = AgentService(settings)
+    agent_sample_service = AgentSampleService(settings)
+    benchmark_task_service = BenchmarkTaskService(settings)
+    calibration_task_service = CalibrationTaskService(settings, registry=registry)
+    calibration_warmup_service = CalibrationWarmupService(
+        settings, tasks=calibration_task_service
+    )
+    calibration_concurrent_service = CalibrationConcurrentService(
+        settings,
+        tasks=calibration_task_service,
+        warmup=calibration_warmup_service,
+    )
+    calibration_result_service = CalibrationResultService(
+        settings, store=calibration_concurrent_service.store, tasks=calibration_task_service
+    )
+    calibration_estimate_service = CalibrationEstimateService(
+        settings,
+        store=calibration_concurrent_service.store,
+        tasks=calibration_task_service,
+        results=calibration_result_service,
+    )
     market_service = MarketService(settings)
     log_service = LogService(settings)
 
     app = FastAPI(title="TwinMarket Control API", version="1.0")
     app.state.settings = settings
+    # Lets tests swap the probe launcher without touching route closures.
+    app.state.benchmark_task_service = benchmark_task_service
+    app.state.calibration_task_service = calibration_task_service
+    app.state.calibration_warmup_service = calibration_warmup_service
+    app.state.calibration_concurrent_service = calibration_concurrent_service
+    app.state.calibration_result_service = calibration_result_service
+    app.state.calibration_estimate_service = calibration_estimate_service
     app.state.registry = registry
     app.state.manager = manager
 
@@ -190,6 +278,222 @@ def create_app(
     @app.get("/api/catalog")
     def catalog():
         return catalog_service.catalog()
+
+    # 新建实验前的 Pre-flight：只读预览正式实验会选中的 Agent 样本，
+    # 不启动 Agent、不调用模型，也不写任何数据库。
+    @app.get("/api/experiments/agent-samples")
+    def experiment_agent_samples(user_count: int = Query(10, ge=1)):
+        return agent_sample_service.sample(user_count)
+
+    # 单 Agent 测速任务：只读已落盘的任务记录，不访问正式 runs。
+    @app.post("/api/benchmark/tasks", status_code=202)
+    def benchmark_create_task(payload: BenchmarkTaskCreate):
+        try:
+            return benchmark_task_service.create_task(
+                user_id=payload.user_id,
+                date=payload.date.isoformat(),
+                user_count=payload.user_count,
+                debug=payload.debug,
+            )
+        except LookupError as error:
+            raise HTTPException(404, str(error))
+        except ValueError as error:
+            raise HTTPException(422, str(error))
+        except (FileNotFoundError, RuntimeError) as error:
+            raise HTTPException(503, str(error))
+
+    @app.get("/api/benchmark/tasks")
+    def benchmark_tasks(
+        page: int = Query(1, ge=1),
+        page_size: int = Query(50, ge=1, le=200),
+        status: Literal["running", "succeeded", "failed"] | None = None,
+        user_id: str | None = None,
+        strategy: str | None = None,
+        model_name: str | None = None,
+    ):
+        return benchmark_task_service.list_tasks(
+            page=page,
+            page_size=page_size,
+            status=status,
+            user_id=user_id,
+            strategy=strategy,
+            model_name=model_name,
+        )
+
+    @app.get("/api/benchmark/tasks/{task_id}/summary")
+    def benchmark_task_summary(task_id: str):
+        summary = benchmark_task_service.task_summary(task_id)
+        if summary is None:
+            raise HTTPException(404, "找不到测速任务")
+        return summary
+
+    @app.get("/api/benchmark/tasks/{task_id}")
+    def benchmark_task_detail(task_id: str):
+        task = benchmark_task_service.get(task_id)
+        if task is None:
+            raise HTTPException(404, "找不到测速任务")
+        return task
+
+    # 历史测速汇总：状态计数覆盖全部记录，性能统计只纳入成功任务。
+    @app.get("/api/benchmark/summary")
+    def benchmark_summary(
+        status: Literal["running", "succeeded", "failed"] | None = None,
+        user_id: str | None = None,
+        strategy: str | None = None,
+        model_name: str | None = None,
+    ):
+        return benchmark_task_service.summary(
+            status=status,
+            user_id=user_id,
+            strategy=strategy,
+            model_name=model_name,
+        )
+
+    # 多任务比较：task_ids 为逗号分隔；阶段按统一顺序对齐，缺失阶段为 null。
+    @app.get("/api/benchmark/compare")
+    def benchmark_compare(task_ids: str = Query(..., min_length=1)):
+        ids = [item.strip() for item in task_ids.split(",") if item.strip()]
+        if not ids:
+            raise HTTPException(422, "task_ids 不能为空")
+        if len(ids) > 20:
+            raise HTTPException(422, "最多同时比较 20 个任务")
+        result = benchmark_task_service.compare(ids)
+        if result["missing"]:
+            raise HTTPException(
+                404, {"error": "部分 task_id 不存在", "missing": result["missing"]}
+            )
+        return result
+
+    # 校准配置快照：只读取当前模型配置并落盘，不启动 Agent、不调用模型。
+    @app.post("/api/benchmark/calibrations", status_code=201)
+    def benchmark_calibration_create(payload: CalibrationCreate):
+        return calibration_task_service.create(**payload.model_dump())
+
+    @app.get("/api/benchmark/calibrations")
+    def benchmark_calibrations(
+        page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100)
+    ):
+        return calibration_task_service.list_calibrations(
+            page=page, page_size=page_size
+        )
+
+    @app.get("/api/benchmark/calibrations/{calibration_id}")
+    def benchmark_calibration_detail(calibration_id: str):
+        record = calibration_task_service.get(calibration_id)
+        if record is None:
+            raise HTTPException(404, "找不到校准任务")
+        return record
+
+    # 串行预热：隔离环境中逐个执行 1–2 个真实 Agent，只验证决策链路与计时，
+    # 不做并发、不计算吞吐量，也不改写 config/model/sample 快照。
+    @app.post("/api/benchmark/calibrations/{calibration_id}/warmup")
+    def benchmark_calibration_warmup(
+        calibration_id: str, payload: CalibrationWarmupRequest | None = None
+    ):
+        try:
+            calibration_warmup_service.run(
+                calibration_id,
+                agent_limit=None if payload is None else payload.agent_limit,
+                force=False if payload is None else payload.force,
+            )
+        except LookupError as error:
+            raise HTTPException(404, str(error))
+        record = calibration_task_service.get(calibration_id)
+        if record is None:
+            raise HTTPException(404, "找不到校准任务")
+        return record
+
+    # 受控并发校准：同一组 Agent 在低到高并发梯度各执行一次，测真实成功吞吐量。
+    # 不做完整实验估算，也不改写 config/model/sample/warmup。
+    @app.post("/api/benchmark/calibrations/{calibration_id}/concurrent")
+    def benchmark_calibration_concurrent(
+        calibration_id: str, payload: CalibrationConcurrentRequest | None = None
+    ):
+        try:
+            calibration_concurrent_service.run(
+                calibration_id,
+                agent_count=None if payload is None else payload.agent_count,
+                levels=None if payload is None else payload.levels,
+                force=False if payload is None else payload.force,
+            )
+        except LookupError as error:
+            raise HTTPException(404, str(error))
+        record = calibration_task_service.get(calibration_id)
+        if record is None:
+            raise HTTPException(404, "找不到校准任务")
+        return record
+
+    # 统一结果读取：只读已落盘的记录与 Agent 结果文件，不重新抽样、不执行 Agent、
+    # 不调用模型；integrity 明确标记缺失、重复、损坏或数值不一致。
+    @app.get("/api/benchmark/calibrations/{calibration_id}/results")
+    def benchmark_calibration_results(calibration_id: str):
+        result = calibration_result_service.read(calibration_id)
+        if result is None:
+            raise HTTPException(404, "找不到校准任务")
+        return result
+
+    @app.get("/api/benchmark/calibrations/{calibration_id}/integrity")
+    def benchmark_calibration_integrity(calibration_id: str):
+        report = calibration_result_service.check(calibration_id)
+        if report is None:
+            raise HTTPException(404, "找不到校准任务")
+        return report
+
+    # 正式实验 Agent 决策耗时估算：只读校准数据，不执行 Agent、不调用模型，
+    # 也不改写任务 3–5 的历史记录。
+    @app.get("/api/benchmark/calibrations/{calibration_id}/estimate")
+    def benchmark_calibration_estimate(
+        calibration_id: str,
+        run_id: str | None = Query(default=None),
+        formal_user_count: int | None = Query(default=None),
+        formal_max_workers: int | None = Query(default=None),
+        activate_prob: float | None = Query(default=None),
+        start_date: str | None = Query(default=None),
+        end_date: str | None = Query(default=None),
+        prob_of_technical: float | None = Query(default=None),
+    ):
+        try:
+            return calibration_estimate_service.estimate(
+                calibration_id,
+                run_id=run_id,
+                formal_user_count=formal_user_count,
+                formal_max_workers=formal_max_workers,
+                activate_prob=activate_prob,
+                start_date=start_date,
+                end_date=end_date,
+                prob_of_technical=prob_of_technical,
+            )
+        except LookupError as error:
+            raise HTTPException(404, str(error))
+
+    @app.post("/api/benchmark/calibrations/{calibration_id}/estimate")
+    def benchmark_calibration_estimate_persist(
+        calibration_id: str, payload: CalibrationEstimateRequest | None = None
+    ):
+        data = payload or CalibrationEstimateRequest()
+        try:
+            return calibration_estimate_service.estimate(
+                calibration_id,
+                run_id=data.run_id,
+                formal_user_count=data.formal_user_count,
+                formal_max_workers=data.formal_max_workers,
+                activate_prob=data.activate_prob,
+                start_date=data.start_date,
+                end_date=data.end_date,
+                prob_of_technical=data.prob_of_technical,
+                persist=True,
+            )
+        except LookupError as error:
+            raise HTTPException(404, str(error))
+
+    @app.get("/api/benchmark/calibrations/{calibration_id}/estimates")
+    def benchmark_calibration_estimates(calibration_id: str):
+        if calibration_task_service.get(calibration_id) is None:
+            raise HTTPException(404, "找不到校准任务")
+        return {
+            "calibration_id": calibration_id,
+            "estimates": calibration_estimate_service.list_estimates(calibration_id),
+        }
 
     @app.get("/api/settings/models")
     def model_settings():

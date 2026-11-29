@@ -1,0 +1,91 @@
+/* 性能评估模块样式：统一 benchmark- 前缀，避免影响实验/智能体等其他空间。 */
+.benchmark-preview .benchmark-count {
+  width: 128px;
+}
+
+.benchmark-preview .benchmark-table {
+  white-space: nowrap;
+}
+
+/* 测速进度：错误信息单行截断，完整内容通过 title 查看，避免长文本撑坏布局。 */
+.benchmark-progress .benchmark-progress-error {
+  display: block;
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.benchmark-progress .benchmark-progress-table {
+  white-space: nowrap;
+}
+
+/* 单任务结果：阶段/分组表保持单行，数值不换行。 */
+.benchmark-task-result .benchmark-task-table {
+  white-space: nowrap;
+}
+
+/* 历史与比较：表格横向滚动时保持首列可见，长错误单行截断。 */
+.benchmark-history .benchmark-history-table,
+.benchmark-compare .benchmark-compare-table {
+  white-space: nowrap;
+}
+
+.benchmark-history .benchmark-history-error,
+.benchmark-compare .benchmark-compare-error {
+  display: block;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.benchmark-history .benchmark-selection-summary {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.benchmark-compare .benchmark-compare-table th:first-child,
+.benchmark-compare .benchmark-compare-table td:first-child {
+  position: sticky;
+  left: 0;
+  background: var(--color-panel-solid);
+  z-index: 1;
+}
+
+.benchmark-compare .benchmark-compare-table thead th:first-child {
+  z-index: 2;
+}
+
+/* 校准备忘：与 V1 测速共用 benchmark 前缀，但只作用于 calibration 页面。 */
+.benchmark-calibration .benchmark-calibration-table {
+  white-space: nowrap;
+}
+
+.benchmark-calibration .benchmark-calibration-error {
+  display: block;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* user_id 列表和异常列表都可能很长：限制高度，避免撑坏页面。 */
+.benchmark-calibration .benchmark-calibration-ids {
+  max-width: 460px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.benchmark-calibration .benchmark-calibration-issues {
+  max-height: 240px;
+  overflow: auto;
+}
+
+.benchmark-calibration .benchmark-calibration-code {
+  font-family: var(--code-font-family);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
