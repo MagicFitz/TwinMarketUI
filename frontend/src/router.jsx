@@ -25,7 +25,13 @@ export function parseRoute(pathname, search = "") {
   const [, , space, sub] = pathname.split("/");
   if (space === "Experiment" && sub === "new")
     return { space, view: "new", from: query.get("from") };
-  return { space: space || "Experiment", view: "index", subview: query.get("view") };
+  return {
+    space: space || "Experiment",
+    view: "index",
+    subview: query.get("view"),
+    // 性能评估在智能体板块内以 ?view=performance 打开，校准 ID 供刷新后恢复。
+    calibration: query.get("calibration"),
+  };
 }
 
 export function RouterProvider({ children }) {
